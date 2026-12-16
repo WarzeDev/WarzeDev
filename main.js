@@ -9,9 +9,9 @@ const API = process.env.PROJECTS_API ||
 const OUT = process.env.OUTPUT_FILE || "README.md";
 
 // Card layout (CSS pixels as displayed in the README)
-const CARD_WIDTH = 272;          // was 270 (+2)
+const CARD_WIDTH = 274;          // was 272 (+2)
 const CARD_HEIGHT = 312;
-const THUMB_WIDTH = 248;         // was 246 (+2)
+const THUMB_WIDTH = 250;         // was 248 (+2)
 const THUMB_HEIGHT = 156;
 
 // Section banner layout
@@ -474,6 +474,9 @@ async function main() {
   const cards = await generateCards(projects);
   console.log(`Cards ready: ${cards.length}. Rendering sections...`);
 
+  // Projects flagged `featured: true` get their own section and are left
+  // out of their normal category.
+  const featured = [];
   const groups = {
     game: [],
     website: [],
@@ -481,10 +484,14 @@ async function main() {
   };
 
   for (const card of cards) {
-    (groups[card.project.type] ??= []).push(card);
+    if (card.project.featured === true) {
+      featured.push(card);
+    } else {
+      (groups[card.project.type] ??= []).push(card);
+    }
   }
 
-  for (const group of Object.values(groups)) {
+  for (const group of [featured, ...Object.values(groups)]) {
     group.sort(
       (a, b) =>
         new Date(b.project.created_at) - new Date(a.project.created_at)
@@ -493,6 +500,7 @@ async function main() {
 
   const sections = (
     await Promise.all([
+      renderSection("Featured", featured),
       renderSection("Games", groups.game),
       renderSection("Websites & Tools", groups.website),
       renderSection("Discord Bots", groups.discord_bot),
