@@ -1,520 +1,472 @@
-// generate-readme.js - run with: bun generate-readme.js
+// Generates README.md and everything in assets/ from the projects API.
+// Run with: bun main.js
 
-import { mkdir, readdir, unlink } from "node:fs/promises";
+import { mkdir, readdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import opentype from "opentype.js";
 import sharp from "sharp";
 
-const API = process.env.PROJECTS_API ||
-  "https://projects.warze.org/api/projects?match=any&sort=created&order=desc";
-const OUT = process.env.OUTPUT_FILE || "README.md";
+const ROOT = dirname(fileURLToPath(import.meta.url));
+const API = (process.env.PROJECTS_API || "https://projects.warze.dev").replace(/\/+$/, "");
+const SITE = "https://warze.dev";
+const OUT = resolve(process.env.OUTPUT_FILE || resolve(ROOT, "README.md"));
+const ASSET_DIR = resolve(dirname(OUT), "assets");
 
-// Card layout (CSS pixels as displayed in the README)
-const CARD_WIDTH = 274;          // was 272 (+2)
-const CARD_HEIGHT = 312;
-const THUMB_WIDTH = 250;         // was 248 (+2)
-const THUMB_HEIGHT = 156;
-
-// Section banner layout
-const BANNER_WIDTH = 840;
-const BANNER_HEIGHT = 64;
-
-// Render scale: 1 = PNG files are exactly CARD_WIDTH / BANNER_WIDTH pixels wide.
-const SCALE = 1;
-const DENSITY = 72 * SCALE;
-
-// Network timeouts (ms)
 const FETCH_TIMEOUT_MS = 20000;
-const HARD_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes total
+const HARD_TIMEOUT_MS = 5 * 60 * 1000;
 
-const OUTPUT_DIR = dirname(resolve(OUT));
-const ASSET_DIR = resolve(OUTPUT_DIR, "assets");
+// Shown at the very top, in this order. `icon` is a file in icons/.
+const SOCIALS = [
+  { label: "GitHub", url: "https://github.com/WarzeDev", icon: "github" },
+  { label: "Discord", url: "https://discord.gg/jtcqgvkZY7", icon: "discord" },
+  { label: "Ko-fi", url: "https://ko-fi.com/warze", icon: "kofi" },
+  { label: "YouTube", url: "https://youtube.com/@warzedev", icon: "youtube" },
+  { label: "Twitter/X", url: "https://x.com/WarzeDev", icon: "twitter" },
+  { label: "Twitch", url: "https://twitch.tv/warzedev", icon: "twitch" },
+  { label: "Reddit", url: "https://reddit.com/user/WarzeDev", icon: "reddit" },
+];
 
-const LANG_COLORS = {
-  JavaScript: "#f1e05a",
-  TypeScript: "#3178c6",
-  HTML: "#e34c26",
-  CSS: "#563d7c",
-  Java: "#b07219",
-  Python: "#3572A5",
-  Vue: "#41b883",
-  React: "#61dafb",
-  "Discord.js": "#5865F2",
-  PixiJS: "#e91e63",
-  "THREE.js": "#049ef4",
-  JSON: "#292929",
-  SQL: "#e38c00",
-  SQLite: "#003b57",
-  Ollama: "#ffffff",
-  AI: "#8a2be2",
-  TailwindCSS: "#38bdf8",
-  default: "#8b949e",
+// `filter` is the matching tab on the website (warze.dev/#type=...).
+// Featured projects are left out of their normal section.
+const SECTIONS = [
+  { title: "Featured", filter: "featured", icon: "type-featured" },
+  { title: "Games", filter: "game", icon: "type-game" },
+  { title: "Websites", filter: "website", icon: "type-website" },
+  { title: "Discord bots", filter: "discord_bot", icon: "discord" },
+  { title: "Mods", filter: "mod", icon: "type-mod" },
+  { title: "Models", filter: "model", icon: "type-model" },
+];
+
+const TYPES = {
+  game: { label: "Game", icon: "type-game", verb: "Play" },
+  website: { label: "Website", icon: "type-website", verb: "Visit" },
+  discord_bot: { label: "Discord bot", icon: "discord", verb: "Try out" },
+  mod: { label: "Mod", icon: "type-mod", verb: "Get" },
+  model: { label: "Model", icon: "type-model", verb: "View" },
+};
+const DEFAULT_TYPE = { label: "Project", icon: "type-website", verb: "Open" };
+
+// Colors for the transparent images, one set per GitHub theme.
+const THEMES = {
+  dark: { text: "#ffffff", soft: "#a8a8a8", red: "#ff3b3b" },
+  light: { text: "#1f2328", soft: "#59636e", red: "#e5202b" },
 };
 
+const DEFAULT_ACCENT = "#ff3b3b";
+
+// Card layout in CSS pixels, as displayed in the README.
+const CARD = { width: 274, height: 342, media: 154, pad: 16, radius: 14 };
+const CARD_SCALE = 2; // rendered at 2x so cards stay sharp on high-DPI screens
+
+// The language shown on a card is the highest one here; unknown ones count as 40.
 const LANG_PRIORITY = {
-  TypeScript: 100,
-  JavaScript: 95,
-  Java: 90,
-  Python: 90,
-  Vue: 85,
-  React: 80,
-  "Discord.js": 80,
-  "THREE.js": 78,
-  PixiJS: 78,
-  TailwindCSS: 70,
-  SQLite: 68,
-  SQL: 65,
-  HTML: 60,
-  CSS: 55,
-  JSON: 20,
-  AI: 15,
-  Ollama: 10,
+  TypeScript: 100, JavaScript: 95, Java: 90, Python: 90, Lua: 90, Vue: 85, React: 80,
+  "Discord.js": 80, "THREE.js": 78, PixiJS: 78, TailwindCSS: 70, SQLite: 68, SQL: 65,
+  HTML: 60, CSS: 55, JSON: 20, AI: 15, Ollama: 10,
 };
+
+// ---------- text ----------
+// Text is drawn as vector outlines, so it looks the same on every machine
+// no matter which fonts are installed.
+
+async function loadFont(family, weight) {
+  const file = resolve(ROOT, `node_modules/@fontsource/${family}/files/${family}-latin-${weight}-normal.woff`);
+  const { buffer, byteOffset, byteLength } = await readFile(file);
+  return opentype.parse(buffer.slice(byteOffset, byteOffset + byteLength));
+}
+
+const FONTS = {
+  regular: await loadFont("geist", 400),
+  medium: await loadFont("geist", 500),
+  semibold: await loadFont("geist", 600),
+  mono: await loadFont("geist-mono", 400),
+};
+
+/** Lays out one line; returns its width and outlines. `tracking` is in em. */
+function layout(text, { font, size, tracking = 0 }, x = 0, y = 0) {
+  const scale = size / font.unitsPerEm;
+  let path = "";
+  let pen = x;
+  let previous = null;
+
+  for (const char of text) {
+    const glyph = font.charToGlyph(char);
+    if (glyph.index === 0) continue; // not in the font (emoji and such)
+    if (previous) pen += font.getKerningValue(previous, glyph) * scale + tracking * size;
+    path += glyph.getPath(pen, y, size).toPathData(2);
+    pen += glyph.advanceWidth * scale;
+    previous = glyph;
+  }
+
+  return { width: pen - x, path };
+}
+
+const textWidth = (text, style) => layout(text, style).width;
+
+const drawText = (text, style, x, y, fill) =>
+  `<path d="${layout(text, style, x, y).path}" fill="${fill}"/>`;
+
+/** Shortens `text` until it fits, ending it with "...". */
+function fit(text, style, maxWidth, force = false) {
+  if (!force && textWidth(text, style) <= maxWidth) return text;
+  let cut = text;
+  while (cut && textWidth(`${cut}...`, style) > maxWidth) cut = cut.slice(0, -1);
+  return `${cut.replace(/[\s.,;:!?-]+$/, "")}...`;
+}
+
+function wrap(text, style, maxWidth, maxLines) {
+  const lines = [];
+  let line = "";
+
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const next = line ? `${line} ${word}` : word;
+    if (line && textWidth(next, style) > maxWidth) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = next;
+    }
+  }
+  if (line) lines.push(line);
+
+  if (lines.length > maxLines) {
+    lines.length = maxLines;
+    let last = lines[maxLines - 1];
+    // Drop whole words, so the text never ends in the middle of one.
+    while (last.includes(" ") && textWidth(`${last}...`, style) > maxWidth) last = last.replace(/ \S*$/, "");
+    lines[maxLines - 1] = fit(last, style, maxWidth, true);
+  }
+  return lines.map((l) => fit(l, style, maxWidth));
+}
 
 // ---------- helpers ----------
 
-function esc(value = "") {
-  return String(value)
+const esc = (value) =>
+  String(value ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
+    .replace(/"/g, "&quot;");
 
-function safeUrl(url) {
-  if (!url) return null;
-
+function safeUrl(url, base) {
   try {
-    const parsed = new URL(url);
-    return ["http:", "https:"].includes(parsed.protocol) ? url : null;
+    const parsed = new URL(url, base);
+    return ["http:", "https:"].includes(parsed.protocol) ? parsed.href : null;
   } catch {
     return null;
   }
 }
 
-function absUrl(path) {
-  if (!path) return null;
-  if (/^https?:\/\//i.test(path)) return safeUrl(path);
-
-  return safeUrl(
-    "https://projects.warze.org/" + path.replace(/^\//, "")
-  );
-}
-
-function primaryLanguage(languages = []) {
-  return [...languages].sort(
-    (a, b) => (LANG_PRIORITY[b] ?? 40) - (LANG_PRIORITY[a] ?? 40)
-  )[0] || null;
-}
-
-function parseGithub(url) {
-  const match = url?.match(/github\.com\/([^/]+)\/([^/#?]+)/i);
-  if (!match) return null;
-
-  return {
-    owner: match[1],
-    repo: match[2].replace(/\.git$/, ""),
-  };
-}
-
-function slugify(value) {
-  return String(value || "project")
+const slugify = (value) =>
+  String(value ?? "")
     .toLowerCase()
+    .replace(/['\u2019]/g, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "")
     .slice(0, 50) || "project";
-}
 
-function truncate(value, max) {
-  const text = String(value || "").trim();
+/** First paragraph of a description, without markdown. */
+const summary = (description) =>
+  String(description ?? "")
+    .trim()
+    .split(/\r?\n\s*\r?\n/)[0]
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^#{1,6}\s+|^[-*]\s+/gm, "")
+    .replace(/\*\*|__|`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
 
-  return text.length > max
-    ? text.slice(0, max - 3).trimEnd() + "..."
-    : text;
-}
+const primaryLanguage = (languages = []) =>
+  [...languages].sort((a, b) => (LANG_PRIORITY[b] ?? 40) - (LANG_PRIORITY[a] ?? 40))[0] ?? null;
 
-function wrapText(value, maxChars, maxLines = 4) {   // default now 4 lines
-  const words = String(value || "").trim().split(/\s+/);
-  const lines = [];
-  let current = "";
-  let overflow = false;
+const fetchWithTimeout = (url) => fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 
-  for (const word of words) {
-    const next = current ? `${current} ${word}` : word;
+async function fetchProjects() {
+  const projects = [];
+  let total = Infinity;
 
-    if (next.length > maxChars && current) {
-      lines.push(current);
-      current = word;
+  while (projects.length < total) {
+    const response = await fetchWithTimeout(
+      `${API}/api/projects?sort=created&order=desc&limit=100&offset=${projects.length}`
+    );
+    if (!response.ok) throw new Error(`API error ${response.status}`);
 
-      if (lines.length === maxLines) {
-        overflow = true;
-        break;
-      }
-    } else {
-      current = next;
-    }
+    const { data, meta } = await response.json();
+    if (!data?.length) break;
+    projects.push(...data);
+    total = meta?.total ?? projects.length;
   }
 
-  if (current && lines.length < maxLines) {
-    lines.push(current);
-  } else if (current) {
-    overflow = true;
-  }
-
-  if (overflow && lines.length) {
-    lines[lines.length - 1] =
-      truncate(lines[lines.length - 1], maxChars - 3) + "...";
-  }
-
-  return lines;
+  return projects;
 }
 
-function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
-  return fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
-}
-
-// ---------- image downloading ----------
-
-const downloadedAssets = new Map();
-
-async function downloadAsset(url) {
-  url = safeUrl(url);
+/** Downloads an uploaded image; null when the project has none. */
+async function downloadImage(path) {
+  const url = path && safeUrl(path, `${API}/`);
   if (!url) return null;
 
-  if (downloadedAssets.has(url)) {
-    return downloadedAssets.get(url);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetchWithTimeout(url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      return Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      if (attempt === 3) throw new Error(`Failed to download ${url}: ${error.message}`);
+      await new Promise((done) => setTimeout(done, 1000 * attempt));
+    }
+  }
+}
+
+async function embed(image, width, height, fitMode) {
+  const png = await sharp(image)
+    .rotate()
+    .resize(width * CARD_SCALE, height * CARD_SCALE, { fit: fitMode, background: "#0000" })
+    .png()
+    .toBuffer();
+  return `data:image/png;base64,${png.toString("base64")}`;
+}
+
+// ---------- icons ----------
+
+const iconCache = new Map();
+
+/** Draws icons/<name>.svg in one color, fitted into a square. */
+async function drawIcon(name, x, y, size, color) {
+  if (!iconCache.has(name)) {
+    iconCache.set(name, await readFile(resolve(ROOT, "icons", `${name}.svg`), "utf8"));
+  }
+  const [, attributes, body] = iconCache.get(name).match(/<svg([^>]*)>([\s\S]*)<\/svg>/);
+  const viewBox = attributes.match(/viewBox="([^"]+)"/)[1];
+  const outlined = /fill="none"/.test(attributes);
+  const paint = outlined
+    ? `fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"`
+    : `fill="${color}"`;
+
+  return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="${viewBox}" ${paint}>${
+    body.replace(/currentColor|#000\b/g, color).trim()
+  }</svg>`;
+}
+
+/** The website's "open" arrow, pointing up and to the right. */
+const drawArrow = (x, y, size, color) =>
+  `<path d="M${x} ${y + size}L${x + size} ${y}M${x + size * 0.2} ${y}H${x + size}V${y + size * 0.8}"
+    fill="none" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>`;
+
+// ---------- colors ----------
+
+const toRgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const toHex = (rgb) => `#${rgb.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("")}`;
+
+/** Black or white, whichever stays readable on top of `hex`. */
+function inkOn(hex) {
+  const [r, g, b] = toRgb(hex);
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.55 ? "#000000" : "#ffffff";
+}
+
+/** The most prominent hue of an image at full brightness, or null if it is mostly grey. */
+async function dominantColor(image) {
+  const pixels = await sharp(image).resize(32, 32, { fit: "fill" }).removeAlpha().toColorspace("srgb").raw().toBuffer();
+  const bins = Array.from({ length: 24 }, () => ({ weight: 0, rgb: [0, 0, 0] }));
+
+  for (let i = 0; i < pixels.length; i += 3) {
+    const rgb = [pixels[i], pixels[i + 1], pixels[i + 2]];
+    const [r, g, b] = rgb;
+    const max = Math.max(...rgb);
+    const delta = max - Math.min(...rgb);
+    const saturation = max ? delta / max : 0;
+    const value = max / 255;
+    if (value < 0.14 || saturation < 0.18) continue;
+
+    const sector = max === r ? ((g - b) / delta + 6) % 6 : max === g ? (b - r) / delta + 2 : (r - g) / delta + 4;
+    const bin = bins[Math.floor(sector * 4) % 24];
+    const weight = saturation * value;
+    bin.weight += weight;
+    rgb.forEach((v, c) => (bin.rgb[c] += v * weight));
   }
 
-  const promise = (async () => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        if (attempt > 0) {
-          await new Promise(resolve => setTimeout(resolve, 1000));
-        }
-
-        const response = await fetchWithTimeout(url, {
-          headers: {
-            "User-Agent": "Warze-README-Generator/1.0",
-          },
-        });
-
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`);
-        }
-
-        const buffer = Buffer.from(await response.arrayBuffer());
-
-        // Decode WebP, JPEG, GIF, etc. and normalize to PNG.
-        const pngBuffer = await sharp(buffer)
-          .rotate()
-          .png()
-          .toBuffer();
-
-        return {
-          dataUri: `data:image/png;base64,${pngBuffer.toString("base64")}`,
-        };
-      } catch (error) {
-        if (attempt === 1) {
-          console.warn(`Failed to download ${url}: ${error.message}`);
-        }
-      }
-    }
-
-    return null;
-  })();
-
-  downloadedAssets.set(url, promise);
-  return promise;
+  if (bins.reduce((sum, bin) => sum + bin.weight, 0) < 1.5) return null;
+  const { rgb } = bins.reduce((best, bin) => (bin.weight > best.weight ? bin : best));
+  return toHex(rgb.map((v) => (v * 255) / Math.max(...rgb)));
 }
 
-// ---------- PNG card generation ----------
+/** The API's `color`; without one, the thumbnail's main color, like on the website. */
+const accentColor = async (project, thumbnail) =>
+  project.color ?? (await dominantColor(thumbnail)) ?? DEFAULT_ACCENT;
 
-function renderCardSVG(project, thumbnail, icon) {
-  const titleX = icon ? 52 : 16;
-  const titleMax = icon ? 20 : 24;
+// ---------- cards ----------
 
-  const title = truncate(project.title || "Untitled project", titleMax);
-  const descriptionLines = wrapText(project.description || "", 38, 4); // wider + 4 lines
+async function renderCard(project, thumbnail, icon, accent) {
+  const { width: W, height: H, media: M, pad: P, radius: R } = CARD;
+  const inner = W - P * 2;
+  const type = TYPES[project.type] ?? DEFAULT_TYPE;
 
-  const language = primaryLanguage(project.languages || []);
-  const languageColor = LANG_COLORS[language] || LANG_COLORS.default;
-  const github = parseGithub(project.github_link || project.link);
+  const titleStyle = { font: FONTS.semibold, size: 17, tracking: -0.02 };
+  const labelStyle = { font: FONTS.mono, size: 10.5, tracking: 0.04 };
+  const textStyle = { font: FONTS.regular, size: 13 };
+  const buttonStyle = { font: FONTS.medium, size: 13 };
 
-  // "slice" = fill the whole container, keep aspect ratio, crop the overflow.
-  // The clip-path trims the overflow and gives the thumbnail rounded corners.
-  const thumbnailBlock = thumbnail
-    ? `<image href="${thumbnail.dataUri}"
-        x="12" y="12" width="${THUMB_WIDTH}" height="${THUMB_HEIGHT}"
-        preserveAspectRatio="xMidYMid slice" clip-path="url(#thumbClip)"/>`
-    : `<text x="${CARD_WIDTH / 2}" y="94" fill="#8b949e"
-        font-size="14" text-anchor="middle">No preview available</text>`;
+  const titleX = icon ? P + 36 : P;
+  const title = fit(project.title || "Untitled project", titleStyle, W - P - titleX);
+  const description = wrap(summary(project.description), textStyle, inner, 3);
+  const language = primaryLanguage(project.languages);
 
-  const iconBlock = icon
-    ? `<image href="${icon.dataUri}" x="16" y="179"
-        width="28" height="28"
-        preserveAspectRatio="xMidYMid slice" clip-path="url(#iconClip)"/>`
-    : "";
+  const buttonY = H - P - 30;
+  const verbWidth = textWidth(type.verb, buttonStyle);
+  const buttonWidth = verbWidth + 40;
+  const ink = inkOn(accent);
 
-  // 4-line description block. Line height 15 keeps 4 lines clear of the divider.
-  const descriptionBlock = descriptionLines
-    .map((line, index) => `
-      <text x="16" y="${224 + index * 15}"
-        fill="#8b949e" font-size="12.5">${esc(line)}</text>
-    `)
-    .join("");
-
-  const languageBlock = language
-    ? `<circle cx="22" cy="297" r="5" fill="${languageColor}"/>
-       <text x="33" y="301" fill="#8b949e" font-size="12">${esc(language)}</text>`
-    : "";
-
-  const repoText = github ? `${github.owner}/${github.repo}` : "";
-
-  const repoBlock = repoText
-    ? `<text x="${CARD_WIDTH - 14}" y="301" text-anchor="end"
-        fill="#6e7681" font-size="10">${esc(truncate(repoText, 22))}</text>`
-    : "";
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg"
-  width="${CARD_WIDTH}" height="${CARD_HEIGHT}"
-  viewBox="0 0 ${CARD_WIDTH} ${CARD_HEIGHT}"
-  font-family="Arial, Helvetica, sans-serif">
-
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
   <defs>
-    <clipPath id="thumbClip">
-      <rect x="12" y="12" width="${THUMB_WIDTH}"
-        height="${THUMB_HEIGHT}" rx="6"/>
-    </clipPath>
-    <clipPath id="iconClip">
-      <rect x="16" y="179" width="28" height="28" rx="6"/>
-    </clipPath>
+    <clipPath id="card"><rect width="${W}" height="${H}" rx="${R}"/></clipPath>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="${P + 30}" cy="${H}" r="250">
+      <stop offset="0" stop-color="${accent}" stop-opacity="0.26"/>
+      <stop offset="0.5" stop-color="${accent}" stop-opacity="0.09"/>
+      <stop offset="1" stop-color="${accent}" stop-opacity="0"/>
+    </radialGradient>
   </defs>
+  <g clip-path="url(#card)">
+    <rect width="${W}" height="${H}" fill="#0a0a0a"/>
+    <rect y="${M}" width="${W}" height="${H - M}" fill="url(#glow)"/>
+    <image href="${await embed(thumbnail, W, M, "cover")}" width="${W}" height="${M}"/>
+    <rect y="${M}" width="${W}" height="1.5" fill="${accent}"/>
+  </g>
+  <rect x="0.5" y="0.5" width="${W - 1}" height="${H - 1}" rx="${R - 0.5}"
+    fill="none" stroke="${accent}" stroke-opacity="0.4"/>
 
-  <rect x="0.5" y="0.5" width="${CARD_WIDTH - 1}"
-    height="${CARD_HEIGHT - 1}" rx="9"
-    fill="#0d1117" stroke="#30363d"/>
+  ${icon ? `<image href="${await embed(icon, 26, 26, "contain")}" x="${P}" y="${M + 15}" width="26" height="26"/>` : ""}
+  ${drawText(title, titleStyle, titleX, M + 34, "#ffffff")}
 
-  <rect x="12" y="12" width="${THUMB_WIDTH}"
-    height="${THUMB_HEIGHT}" rx="6" fill="#161b22"/>
+  ${await drawIcon(type.icon, P, M + 51, 13, accent)}
+  ${drawText(type.label.toUpperCase(), labelStyle, P + 19, M + 61.5, "#a8a8a8")}
 
-  ${thumbnailBlock}
-  ${iconBlock}
+  ${description.map((line, i) => drawText(line, textStyle, P, M + 85 + i * 19, "#b4b4b4")).join("\n  ")}
 
-  <text x="${titleX}" y="199" fill="#e6edf3"
-    font-size="18" font-weight="600">${esc(title)}</text>
-
-  ${descriptionBlock}
-
-  <path d="M12 280 H${CARD_WIDTH - 12}" stroke="#30363d" stroke-width="1"/>
-
-  ${languageBlock}
-  ${repoBlock}
+  <rect x="${P}" y="${buttonY}" width="${buttonWidth}" height="30" rx="15" fill="${accent}"/>
+  ${drawText(type.verb, buttonStyle, P + 13, buttonY + 19.5, ink)}
+  ${drawArrow(P + 13 + verbWidth + 7, buttonY + 11.5, 7, ink)}
+  ${language ? drawText(language, labelStyle, W - P - textWidth(language, labelStyle), buttonY + 18.5, "#a8a8a8") : ""}
 </svg>`;
+
+  return sharp(Buffer.from(svg), { density: 72 * CARD_SCALE }).webp({ quality: 88 }).toBuffer();
 }
 
-async function svgToPng(svg, filepath) {
-  await sharp(Buffer.from(svg), { density: DENSITY })
-    .png()
-    .toFile(filepath);
+// ---------- transparent images (social icons and section titles) ----------
+
+const written = new Set();
+
+async function writeAsset(name, content) {
+  await writeFile(resolve(ASSET_DIR, name), content);
+  written.add(name);
 }
 
-async function generateCards(projects) {
+/** Writes one SVG per theme and returns a <picture> that follows GitHub's theme. */
+async function themedPicture(name, alt, render) {
+  let size;
+  for (const [theme, colors] of Object.entries(THEMES)) {
+    const { width, height, body } = await render(colors);
+    size = { width: Math.ceil(width), height };
+    await writeAsset(
+      `${name}-${theme}.svg`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${size.width}" height="${height}" viewBox="0 0 ${size.width} ${height}">${body}</svg>\n`
+    );
+  }
+  return (
+    `<picture><source media="(prefers-color-scheme: dark)" srcset="assets/${name}-dark.svg">` +
+    `<img src="assets/${name}-light.svg" width="${size.width}" height="${size.height}" alt="${esc(alt)}"></picture>`
+  );
+}
+
+async function renderSocials() {
+  const links = [];
+  for (const { label, url, icon } of SOCIALS) {
+    // The empty space on the right is part of the image, so the icons are evenly spaced.
+    const picture = await themedPicture(`social-${icon}`, label, async ({ soft }) => ({
+      width: 42,
+      height: 28,
+      body: await drawIcon(icon, 0, 0, 28, soft),
+    }));
+    links.push(`<a href="${esc(url)}" title="${esc(label)}">${picture}</a>`);
+  }
+  return `<p>\n${links.join("\n")}\n</p>`;
+}
+
+async function renderTitle({ title, filter, icon }) {
+  const titleStyle = { font: FONTS.semibold, size: 28, tracking: -0.035 };
+  const linkStyle = { font: FONTS.regular, size: 15 };
+  const linkText = "warze.dev";
+
+  const picture = await themedPicture(`title-${slugify(title)}`, title, async ({ text, soft, red }) => {
+    const linkX = 34 + textWidth(title, titleStyle) + 14;
+    const arrowX = linkX + textWidth(linkText, linkStyle) + 6;
+    return {
+      width: arrowX + 10,
+      height: 40,
+      body: [
+        await drawIcon(icon, 0, 8, 24, red),
+        drawText(title, titleStyle, 34, 30, text),
+        drawText(linkText, linkStyle, linkX, 30, soft),
+        drawArrow(arrowX, 21, 8, soft),
+      ].join(""),
+    };
+  });
+
+  const url = `${SITE}/#type=${filter}`;
+  return `<h3><a href="${url}" title="See all on warze.dev">${picture}</a></h3>`;
+}
+
+// ---------- README ----------
+
+async function renderProject(project) {
+  const thumbnail = await downloadImage(project.thumbnail);
+  if (!thumbnail) {
+    console.log(`Skipped ${project.title}: no thumbnail`);
+    return null;
+  }
+
+  const icon = await downloadImage(project.icon);
+  const accent = await accentColor(project, thumbnail);
+  const file = `card-${slugify(project.title)}-${project.id}.webp`;
+  await writeAsset(file, await renderCard(project, thumbnail, icon, accent));
+  console.log(`${project.title}: ${accent}${project.color ? "" : " (from thumbnail)"}`);
+
+  const alt = `${project.title} - ${summary(project.description)}`;
+  const image = `<img src="assets/${file}" width="${CARD.width}" alt="${esc(alt)}">`;
+  const link = safeUrl(project.link) ?? safeUrl(project.github_link);
+  return link ? `<a href="${esc(link)}">${image}</a>` : image;
+}
+
+async function main() {
+  setTimeout(() => {
+    console.error(`Aborting: took longer than ${HARD_TIMEOUT_MS / 1000}s.`);
+    process.exit(2);
+  }, HARD_TIMEOUT_MS).unref();
+
   await mkdir(ASSET_DIR, { recursive: true });
+  const projects = await fetchProjects();
+  const parts = [await renderSocials()];
 
-  const existing = await readdir(ASSET_DIR);
+  for (const section of SECTIONS) {
+    const cards = [];
+    for (const project of projects) {
+      const filter = project.featured ? "featured" : project.type;
+      if (filter !== section.filter) continue;
+      const card = await renderProject(project);
+      if (card) cards.push(card);
+    }
+    if (cards.length) parts.push(await renderTitle(section), cards.join("\n"));
+  }
 
-  for (const file of existing) {
-    if (
-      /^project-card-.*\.(svg|png)$/.test(file) ||
-      /^project-asset-/.test(file) ||
-      /^section-.*\.png$/.test(file)
-    ) {
+  await writeFile(OUT, `${parts.join("\n\n")}\n`);
+
+  // Remove images from earlier runs. Done last, so a failed run leaves the old README intact.
+  for (const file of await readdir(ASSET_DIR)) {
+    if (/^(card|title|social|project-card|section)-.*\.(svg|png|webp)$/.test(file) && !written.has(file)) {
       await unlink(resolve(ASSET_DIR, file));
     }
   }
 
-  downloadedAssets.clear();
-
-  const cards = [];
-
-  for (let i = 0; i < projects.length; i++) {
-    const project = projects[i];
-    console.log(`[${i + 1}/${projects.length}] ${project.title || "Untitled project"}`);
-
-    const thumbnail = await downloadAsset(absUrl(project.thumbnail));
-
-    // Skip projects without a valid image preview.
-    if (!thumbnail) {
-      console.log(`  Skipped: no preview`);
-      continue;
-    }
-
-    const icon = await downloadAsset(absUrl(project.icon));
-    const filename = `project-card-${slugify(project.title)}-${i + 1}.png`;
-
-    const svg = renderCardSVG(project, thumbnail, icon);
-    await svgToPng(svg, resolve(ASSET_DIR, filename));
-
-    cards.push({ project, filename });
-    console.log(`  Generated ${filename}`);
-  }
-
-  return cards;
-}
-
-// ---------- section banner generation (red & white) ----------
-
-function renderBannerSVG(title, count) {
-  const W = BANNER_WIDTH;
-  const H = BANNER_HEIGHT;
-
-  const pillW = 64;
-  const pillH = 30;
-  const pillX = W - 24 - pillW;
-  const pillY = (H - pillH) / 2;
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg"
-  width="${W}" height="${H}" viewBox="0 0 ${W} ${H}"
-  font-family="Arial, Helvetica, sans-serif">
-
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#9b111e"/>
-      <stop offset="0.55" stop-color="#d7263d"/>
-      <stop offset="1" stop-color="#ff4d5e"/>
-    </linearGradient>
-    <clipPath id="round">
-      <rect width="${W}" height="${H}" rx="12"/>
-    </clipPath>
-  </defs>
-
-  <g clip-path="url(#round)">
-    <rect width="${W}" height="${H}" fill="url(#bg)"/>
-
-    <!-- slanted white accents -->
-    <polygon points="${W - 250},0 ${W - 190},0 ${W - 250 + 40},${H} ${W - 250 - 20},${H}"
-      fill="#ffffff" opacity="0.10"/>
-    <polygon points="${W - 170},0 ${W - 150},0 ${W - 170 + 40},${H} ${W - 170 + 20},${H}"
-      fill="#ffffff" opacity="0.18"/>
-    <polygon points="0,0 90,0 60,${H} 0,${H}" fill="#ffffff" opacity="0.10"/>
-
-    <!-- bottom highlight line -->
-    <rect x="0" y="${H - 3}" width="${W}" height="3" fill="#ffffff" opacity="0.85"/>
-  </g>
-
-  <text x="28" y="${H / 2 + 10}" fill="#ffffff"
-    font-size="28" font-weight="800" letter-spacing="1">${esc(title)}</text>
-
-  <!-- count pill -->
-  <rect x="${pillX}" y="${pillY}" width="${pillW}" height="${pillH}"
-    rx="${pillH / 2}" fill="#ffffff"/>
-  <text x="${pillX + pillW / 2}" y="${pillY + 21}" text-anchor="middle"
-    fill="#c1121f" font-size="16" font-weight="800">${count}</text>
-</svg>`;
-}
-
-// ---------- README generation ----------
-
-async function renderSection(title, projects) {
-  if (!projects.length) return "";
-
-  const bannerFile = `section-${slugify(title)}.png`;
-  await svgToPng(
-    renderBannerSVG(title, projects.length),
-    resolve(ASSET_DIR, bannerFile)
-  );
-  console.log(`Generated ${bannerFile}`);
-
-  const banner = `<img src="assets/${bannerFile}" width="${BANNER_WIDTH}" alt="${esc(title)}" />`;
-
-  const images = projects.map(({ project, filename }) => {
-    const link = safeUrl(project.link || project.github_link);
-
-    // Alt text = title + short description, so the description is embedded
-    // in the README's image alt text (tooltip / a11y / fallback).
-    const desc = truncate(project.description || "", 120);
-    const alt = desc
-      ? `${project.title || "Untitled project"} - ${desc}`
-      : (project.title || "Untitled project");
-
-    const image = `<img src="assets/${filename}" width="${CARD_WIDTH}" alt="${esc(alt)}" />`;
-
-    return link
-      ? `<a href="${esc(link)}">${image}</a>`
-      : image;
-  });
-
-  return `<p align="center">${banner}</p>
-
-${images.join("\n")}`;
-}
-
-// ---------- main ----------
-
-async function main() {
-  const hardTimeout = setTimeout(() => {
-    console.error(`Aborting: exceeded ${HARD_TIMEOUT_MS / 1000}s hard timeout.`);
-    process.exit(2);
-  }, HARD_TIMEOUT_MS);
-  hardTimeout.unref();
-
-  console.log(`Fetching ${API} ...`);
-  const response = await fetchWithTimeout(API);
-
-  if (!response.ok) {
-    throw new Error(`API error ${response.status}`);
-  }
-
-  const json = await response.json();
-  const projects = json.data ?? [];
-  console.log(`Got ${projects.length} projects. Downloading assets...`);
-
-  const cards = await generateCards(projects);
-  console.log(`Cards ready: ${cards.length}. Rendering sections...`);
-
-  // Projects flagged `featured: true` get their own section and are left
-  // out of their normal category.
-  const featured = [];
-  const groups = {
-    game: [],
-    website: [],
-    discord_bot: [],
-  };
-
-  for (const card of cards) {
-    if (card.project.featured === true) {
-      featured.push(card);
-    } else {
-      (groups[card.project.type] ??= []).push(card);
-    }
-  }
-
-  for (const group of [featured, ...Object.values(groups)]) {
-    group.sort(
-      (a, b) =>
-        new Date(b.project.created_at) - new Date(a.project.created_at)
-    );
-  }
-
-  const sections = (
-    await Promise.all([
-      renderSection("Featured", featured),
-      renderSection("Games", groups.game),
-      renderSection("Websites & Tools", groups.website),
-      renderSection("Discord Bots", groups.discord_bot),
-    ])
-  ).filter(Boolean);
-
-  await Bun.write(OUT, sections.join("\n\n") + "\n");
-
-  console.log(`Generated ${cards.length} PNG cards.`);
-  console.log(`Assets directory: ${ASSET_DIR}`);
   console.log(`README updated: ${OUT}`);
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+await main();
